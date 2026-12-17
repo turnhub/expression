@@ -123,6 +123,31 @@ iex> Expression.evaluate("@(FaLsE)")
 {:ok, [false]}
 ```
 
+# Lazy roots
+
+A variable does not have to be loaded into the context up front. Register its
+name as a lazy root and any path that starts there is handed, whole, to a
+resolver function at the moment an expression reads it:
+
+```elixir
+resolver = fn "global", path, _context ->
+  # path is [attribute: "clinics", key: 2, attribute: "city"]
+  MyApp.DataTables.lookup(path)
+end
+
+context = Expression.Context.build(%{"contact" => contact}, lazy: %{"global" => resolver})
+
+Expression.evaluate_as_string!("Your clinic is in @global.clinics[2].city", context)
+```
+
+The resolver is called once per path and returns `{:ok, value}`,
+`{:ok, value, remaining_segments}`, `:not_found` or `{:error, reason}`. Key
+expressions such as `[contact.row]` are evaluated before the call. Root names
+must be registered in lowercase, and nothing is cached between calls.
+
+See the "Lazy roots" section of the `Expression.Context` documentation for the
+full contract.
+
 # Future extensions
 
 - It may be worth implementing a binary only expression parser, something
@@ -139,7 +164,7 @@ by adding `expression` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:expression, "~> 3.0.0-rc.6"}
+    {:expression, "~> 3.0.0-rc.7"}
   ]
 end
 ```
