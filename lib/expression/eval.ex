@@ -40,6 +40,17 @@ defmodule Expression.Eval do
     eval!(ast, context, mod)
   end
 
+  # Lazy roots: a path whose root is registered in `lazy` is handed whole to
+  # its resolver. The guard keeps this to a single map_size check for contexts
+  # that register none.
+  def eval!({type, _} = path, %Expression.Context{lazy: lazy} = context, mod)
+      when type in [:atom, :attribute, :key] and map_size(lazy) > 0 do
+    case lazy_root(path, lazy) do
+      {:ok, root, resolver} -> resolve_lazy!(root, resolver, path, context, mod)
+      :error -> eval_in_memory!(path, context, mod)
+    end
+  end
+
   def eval!({:atom, atom}, {:not_found, history}, _mod),
     do: {:not_found, history ++ [atom]}
 
@@ -167,6 +178,152 @@ defmodule Expression.Eval do
       [result] -> result
       chunks -> chunks
     end
+  end
+
+  # A path is a nest of `:attribute` and `:key` nodes whose innermost subject
+  # is a single `{:atom, name}`: that atom is the root. Anything else, such as
+  # a lambda capture or a function result, has no root and is never lazy.
+  # The resolver is typed as a bare function here, rather than as
+  # `t:Expression.Context.resolver/0`, so that `call_resolver!/5` can still
+  # report a return value that breaks the contract.
+  @spec lazy_root(tuple(), map()) :: {:ok, String.t(), (... -> term())} | :error
+  defp lazy_root({:atom, root}, lazy) do
+    case lazy do
+      %{^root => resolver} -> {:ok, root, resolver}
+      _other -> :error
+    end
+  end
+
+  defp lazy_root({:attribute, [subject | steps]}, lazy) do
+    if Enum.all?(steps, &attribute_step?/1), do: lazy_root(subject, lazy), else: :error
+  end
+
+  defp lazy_root({:key, [subject, _key]}, lazy), do: lazy_root(subject, lazy)
+  defp lazy_root(_other, _lazy), do: :error
+
+  @spec attribute_step?(tuple()) :: boolean()
+  defp attribute_step?({type, _value}), do: type in [:atom, :literal]
+
+  # Mirrors the struct-context clauses of `eval!/3` for a path that does not
+  # start at a lazy root, except that the head of an attribute chain is
+  # evaluated against the full context rather than the bare vars, so that a key
+  # expression nested in it, as in `@foo[global.row].bar`, can still reach a
+  # lazy root.
+  @spec eval_in_memory!(tuple(), Expression.Context.t(), module()) :: term()
+  defp eval_in_memory!({:atom, atom}, %Expression.Context{vars: vars}, _mod),
+    do: case_insensitive_get(vars, atom)
+
+  defp eval_in_memory!({:key, [subject_ast, key_ast]}, context, mod),
+    do: read_key_from_subject(eval!(subject_ast, context, mod), eval!(key_ast, context, mod))
+
+  defp eval_in_memory!({:attribute, [{:attribute, ast}, literal: literal]}, context, mod),
+    do: eval!({:attribute, [{:attribute, ast}, atom: to_string(literal)]}, context, mod)
+
+  defp eval_in_memory!({:attribute, [head | steps]}, context, mod),
+    do: Enum.reduce(steps, eval!(head, context, mod), &eval!(&1, &2, mod))
+
+  @spec resolve_lazy!(
+          String.t(),
+          (... -> term()),
+          tuple(),
+          Expression.Context.t(),
+          module()
+        ) :: term()
+  defp resolve_lazy!(root, resolver, path, context, mod) do
+    case lazy_segments(path, context, mod) do
+      {:ok, segments} -> call_resolver!(root, resolver, segments, context, mod)
+      # A key that refers to a missing variable reads nothing, as it does in memory
+      :missing_key -> nil
+    end
+  end
+
+  @spec call_resolver!(
+          String.t(),
+          (... -> term()),
+          [Expression.Context.segment()],
+          Expression.Context.t(),
+          module()
+        ) :: term()
+  defp call_resolver!(root, resolver, segments, context, mod) do
+    case resolver.(root, segments, context) do
+      {:ok, value} ->
+        value
+
+      {:ok, value, remaining} ->
+        remaining
+        |> Enum.reduce(value, &read_segment(&1, &2, mod))
+        |> lazy_not_found(root, segments)
+
+      :not_found ->
+        lazy_not_found({:not_found, []}, root, segments)
+
+      {:error, reason} ->
+        raise Expression.Error,
+          type: :eval,
+          message:
+            "Unable to resolve `#{lazy_reference(root, segments)}`, reason: #{inspect(reason)}"
+
+      other ->
+        raise ArgumentError,
+              "the resolver for lazy root #{inspect(root)} returned #{inspect(other)}, " <>
+                "expected {:ok, value}, {:ok, value, remaining}, :not_found or {:error, reason}"
+    end
+  end
+
+  # Turns the AST of a path into the segments handed to the resolver, in source
+  # order, evaluating each key expression against the full context.
+  @spec lazy_segments(tuple(), Expression.Context.t(), module()) ::
+          {:ok, [Expression.Context.segment()]} | :missing_key
+  defp lazy_segments({:atom, _root}, _context, _mod), do: {:ok, []}
+
+  defp lazy_segments({:attribute, [subject | steps]}, context, mod) do
+    with {:ok, segments} <- lazy_segments(subject, context, mod) do
+      {:ok, segments ++ Enum.map(steps, &attribute_segment/1)}
+    end
+  end
+
+  defp lazy_segments({:key, [subject, key_ast]}, context, mod) do
+    with {:ok, segments} <- lazy_segments(subject, context, mod),
+         {:ok, key} <- lazy_key(eval!(key_ast, context, mod)) do
+      {:ok, segments ++ [{:key, key}]}
+    end
+  end
+
+  # A literal in attribute position is a string key: `@foo.123.bar` reads "123"
+  @spec attribute_segment({:atom, String.t()} | {:literal, term()}) :: {:attribute, String.t()}
+  defp attribute_segment({:atom, name}), do: {:attribute, name}
+  defp attribute_segment({:literal, literal}), do: {:attribute, to_string(literal)}
+
+  @spec lazy_key(term()) :: {:ok, term()} | :missing_key
+  defp lazy_key({:not_found, _history}), do: :missing_key
+  defp lazy_key(number) when is_number(number), do: {:ok, trunc(number)}
+  defp lazy_key(other), do: {:ok, other}
+
+  # Applies a segment the resolver left unconsumed with the in-memory rules
+  @spec read_segment(Expression.Context.segment(), term(), module()) :: term()
+  defp read_segment({:attribute, name}, subject, mod), do: eval!({:atom, name}, subject, mod)
+  defp read_segment({:key, key}, subject, _mod), do: read_key_from_subject(subject, key)
+
+  # A missing lazy path reports the whole reference, so that it renders back as
+  # the text the author wrote rather than as its last segment.
+  @spec lazy_not_found(term(), String.t(), [Expression.Context.segment()]) :: term()
+  defp lazy_not_found({:not_found, _history}, root, segments),
+    do: {:not_found, [root | Enum.map(segments, &segment_name/1)]}
+
+  defp lazy_not_found(value, _root, _segments), do: value
+
+  @spec segment_name(Expression.Context.segment()) :: String.t()
+  defp segment_name({:attribute, name}), do: name
+  defp segment_name({:key, key}) when is_binary(key), do: key
+  defp segment_name({:key, key}) when is_number(key), do: to_string(key)
+  defp segment_name({:key, key}), do: inspect(key)
+
+  @spec lazy_reference(String.t(), [Expression.Context.segment()]) :: String.t()
+  defp lazy_reference(root, segments) do
+    Enum.reduce(segments, root, fn
+      {:attribute, name}, reference -> "#{reference}.#{name}"
+      {:key, key}, reference -> "#{reference}[#{inspect(key)}]"
+    end)
   end
 
   defp read_key_from_subject(_subject, {:not_found, _}), do: nil
