@@ -66,13 +66,115 @@ defmodule Expression.Context do
     iex> ctx.private
     %{number: %{uuid: "abc"}}
 
+  ## Lazy roots
+
+  A lazy root is a variable name whose value is not held in `vars`. When an
+  expression reads a path that starts at a lazy root, the evaluator hands the
+  whole path to a resolver function instead of walking an in-memory map. This
+  lets a caller back a variable with a data store and fetch only what an
+  expression reads, at the moment it reads it.
+
+  Register lazy roots with the `:lazy` option of `build/2`, as a map of root
+  name to resolver. They only exist on the struct context; a plain map context
+  has no lazy roots.
+
+    iex> clinics = [%{"city" => "Cape Town"}, %{"city" => "Durban"}]
+    iex> resolver = fn "global", [{:attribute, "clinics"}, {:key, index}, {:attribute, "city"}], _context ->
+    ...>   {:ok, Enum.at(clinics, index)["city"]}
+    ...> end
+    iex> context = Expression.Context.build(%{}, lazy: %{"global" => resolver})
+    iex> Expression.evaluate_as_string!("The clinic is in @global.clinics[1].city", context)
+    "The clinic is in Durban"
+
+  ### The resolver contract
+
+  A resolver (`t:resolver/0`) receives three arguments: the root name, the
+  path as a list of segments (`t:segment/0`), and the full context struct.
+
+    * `.name` arrives as `{:attribute, "name"}`.
+    * `.123` arrives as `{:attribute, "123"}`: a literal in attribute position
+      is a string key, as it is for in-memory variables.
+    * `[expr]` arrives as `{:key, value}`, where `value` is `expr` already
+      evaluated against the full context, so `[contact.row]` arrives as the
+      row's value. A numeric key is truncated to an integer.
+    * The root on its own, `@global`, arrives with an empty path.
+
+  The resolver is called exactly once for each path, with the longest chain. It
+  is never called for a prefix of a longer path. If a key expression refers to
+  a variable that does not exist, the resolver is not called and the path
+  evaluates to `nil`.
+
+  Results are not cached: a path that appears twice is resolved twice. A caller
+  that wants memoisation does it inside the resolver.
+
+  ### Return values
+
+    * `{:ok, value}` - `value` is the result of the whole path.
+    * `{:ok, value, remaining}` - the resolver consumed part of the path. The
+      `remaining` segments are applied to `value` in memory, with the same
+      rules as for ordinary variables.
+    * `:not_found` - the path does not exist. It evaluates like an unknown
+      variable: `nil` through `Expression.evaluate!/4`, and rendered back as
+      text through `Expression.evaluate_as_string!/4`.
+    * `{:error, reason}` - raises `Expression.Error` with `type: :eval`.
+
+  An exception raised inside the resolver propagates unchanged.
+
+    iex> resolver = fn
+    ...>   "global", [{:attribute, "config"} | remaining], _context ->
+    ...>     {:ok, %{"name" => "Clinic finder"}, remaining}
+    ...>   "global", _path, _context ->
+    ...>     :not_found
+    ...> end
+    iex> context = Expression.Context.build(%{}, lazy: %{"global" => resolver})
+    iex> Expression.evaluate!("@global.config.name", context)
+    "Clinic finder"
+    iex> Expression.evaluate!("@global.unknown", context)
+    nil
+    iex> Expression.evaluate_as_string!("@global.unknown", context)
+    "@global.unknown"
+
+  ### Names and case
+
+  Root names are compared with exact string equality against the name the
+  parser produced. The parser currently lowercases every variable name, so
+  register roots in lowercase: `"global"`, not `"Global"`. If a name is both in
+  `vars` and in `lazy`, the lazy root wins.
+
+  The library applies no case rule to segments. It passes names exactly as the
+  parser produced them and the resolver decides how to match. While the parser
+  lowercases, `@global.Config.ClinicName` reaches the resolver as
+  `{:attribute, "config"}` and `{:attribute, "clinicname"}`. Expressions are
+  moving towards case-sensitive names; when the parser stops lowercasing,
+  resolvers will receive the original case with no change to this feature.
+
   """
 
-  defstruct vars: %{}, private: %{}
+  defstruct vars: %{}, private: %{}, lazy: %{}
+
+  @typedoc """
+  One step of a path below a lazy root.
+
+  `{:attribute, name}` is a `.name` step. `{:key, value}` is a `[expr]` step,
+  carrying the evaluated value of `expr`.
+  """
+  @type segment :: {:attribute, String.t()} | {:key, term()}
+
+  @typedoc """
+  Resolves a path below a lazy root. See the "Lazy roots" section of the
+  module documentation for the contract.
+  """
+  @type resolver ::
+          (root :: String.t(), path :: [segment()], context :: t() ->
+             {:ok, term()}
+             | {:ok, term(), remaining :: [segment()]}
+             | :not_found
+             | {:error, term()})
 
   @type t :: %__MODULE__{
           vars: map(),
-          private: map()
+          private: map(),
+          lazy: %{optional(String.t()) => resolver()}
         }
 
   @spec new(map, Keyword.t() | nil) :: map
@@ -99,6 +201,11 @@ defmodule Expression.Context do
   ## Options
 
     * `:private` - a map of callback-only data (default: `%{}`)
+    * `:lazy` - a map of root name to `t:resolver/0` (default: `%{}`). A path
+      that starts at one of these names is handed to its resolver instead of
+      being read from `vars`. Names must be lowercase while the parser
+      lowercases variable names. See the "Lazy roots" section of the module
+      documentation.
 
   Any other options are passed through to `new/2` for variable normalization.
 
@@ -110,14 +217,26 @@ defmodule Expression.Context do
       iex> ctx.private.token
       "secret"
 
+      iex> resolver = fn "global", [{:attribute, name}], _context -> {:ok, String.upcase(name)} end
+      iex> ctx = Expression.Context.build(%{name: "Jane"}, lazy: %{"global" => resolver})
+      iex> Map.keys(ctx.lazy)
+      ["global"]
+      iex> Expression.evaluate_as_string!("@name reads @global.hello", ctx)
+      "Jane reads HELLO"
+
+      iex> Expression.Context.build(%{}).lazy
+      %{}
+
   """
   @spec build(map, Keyword.t()) :: t
   def build(vars, opts \\ []) when is_map(vars) do
-    {private, context_opts} = Keyword.pop(opts, :private, %{})
+    {private, opts} = Keyword.pop(opts, :private, %{})
+    {lazy, context_opts} = Keyword.pop(opts, :lazy, %{})
 
     %__MODULE__{
       vars: new(vars, context_opts),
-      private: private
+      private: private,
+      lazy: lazy
     }
   end
 

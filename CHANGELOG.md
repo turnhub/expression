@@ -1,5 +1,19 @@
 # Changelog
 
+## v3.0.0-rc.7
+
+### Added
+
+- Lazy roots. `Expression.Context.build/2` takes a `:lazy` option that maps a
+  variable name to a resolver function. A path that starts at such a name, like
+  `@global.clinics[2].city`, is handed to the resolver in a single call as a
+  list of `{:attribute, name}` and `{:key, value}` segments, instead of being
+  walked through an in-memory map. This lets a caller back a variable with a
+  data store and fetch only what an expression reads. The resolver returns
+  `{:ok, value}`, `{:ok, value, remaining}`, `:not_found` or `{:error, reason}`;
+  see the "Lazy roots" section of the `Expression.Context` documentation.
+  Plain-map contexts and struct contexts without lazy roots are unaffected.
+
 ## v3.0.0-rc.6
 
 ### Fixed
