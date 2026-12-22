@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.0.0
+
+The first stable release of v3. It contains everything from the release
+candidates listed below. See v3.0.0-rc.0 for the breaking changes and how to
+migrate from v2.
+
+### Changed
+
+- The `timex` dependency now requires `~> 4.0`, it was `~> 3.7` in the release
+  candidates. Applications that depend on `timex` themselves need to allow
+  version 4 as well.
+
 ## v3.0.0-rc.6
 
 ### Fixed
