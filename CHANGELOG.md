@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.0.0
+
+The first stable release of v3. It contains everything from the release
+candidates listed below. See v3.0.0-rc.0 for the breaking changes and how to
+migrate from v2.
+
+### Changed
+
+- `timex` 4 is now supported alongside `timex` 3.7. The release candidates only
+  allowed `~> 3.7`.
+
 ## v3.0.0-rc.6
 
 ### Fixed
