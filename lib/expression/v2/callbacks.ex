@@ -28,12 +28,20 @@ defmodule Expression.V2.Callbacks do
 
   Reserved words such as `and`, `if`, and `or` are automatically suffixed
   with an `_` underscore.
+
+  Function names come from expression text, which may be untrusted, and atoms are
+  never garbage collected. Only atoms that already exist are returned, `nil` is
+  returned for any other name. The callback module must be loaded before calling
+  this, otherwise the names of its functions may not exist as atoms yet.
   """
+  @spec atom_function_name(function_name :: String.t()) :: atom | nil
   def atom_function_name(function_name) when function_name in @reserved_words,
     do: atom_function_name("#{function_name}_")
 
   def atom_function_name(function_name) do
-    String.to_atom(function_name)
+    String.to_existing_atom(function_name)
+  rescue
+    ArgumentError -> nil
   end
 
   @doc """
@@ -76,10 +84,15 @@ defmodule Expression.V2.Callbacks do
           | {:vargs, module, function_name :: atom}
           | {:error, reason :: String.t()}
   def implements(module \\ Standard, function_name, arguments) do
+    # Load the modules before looking up the names, loading is what guarantees that
+    # the atoms for the functions they export exist.
+    Code.ensure_loaded!(module)
+    Code.ensure_loaded!(Standard)
+
+    # Either can be `nil` for an unknown function. No callback module exports a
+    # function called `nil`, so these fall through to the error below.
     exact_function_name = atom_function_name(function_name)
     vargs_function_name = atom_function_name("#{function_name}_vargs")
-
-    Code.ensure_loaded!(module)
 
     cond do
       function_exported?(module, exact_function_name, length(arguments) + 1) ->
